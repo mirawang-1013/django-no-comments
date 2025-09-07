@@ -1,0 +1,644 @@
+
+
+
+
+import time
+
+import warnings
+
+
+
+from asgiref.sync import sync_to_async
+
+
+
+from django.core.exceptions import ImproperlyConfigured
+
+from django.utils.module_loading import import_string
+
+from django.utils.regex_helper import _lazy_re_compile
+
+
+
+
+
+class InvalidCacheBackendError(ImproperlyConfigured):
+
+    pass
+
+
+
+
+
+class CacheKeyWarning(RuntimeWarning):
+
+    pass
+
+
+
+
+
+class InvalidCacheKey(ValueError):
+
+    pass
+
+
+
+
+
+                                                                     
+
+                     
+
+DEFAULT_TIMEOUT = object()
+
+
+
+                                                  
+
+MEMCACHE_MAX_KEY_LENGTH = 250
+
+
+
+
+
+def default_key_func(key, key_prefix, version):
+
+    
+
+    return "%s:%s:%s" % (key_prefix, version, key)
+
+
+
+
+
+def get_key_func(key_func):
+
+    
+
+    if key_func is not None:
+
+        if callable(key_func):
+
+            return key_func
+
+        else:
+
+            return import_string(key_func)
+
+    return default_key_func
+
+
+
+
+
+class BaseCache:
+
+    _missing_key = object()
+
+
+
+    def __init__(self, params):
+
+        timeout = params.get("timeout", params.get("TIMEOUT", 300))
+
+        if timeout is not None:
+
+            try:
+
+                timeout = int(timeout)
+
+            except (ValueError, TypeError):
+
+                timeout = 300
+
+        self.default_timeout = timeout
+
+
+
+        options = params.get("OPTIONS", {})
+
+        max_entries = params.get("max_entries", options.get("MAX_ENTRIES", 300))
+
+        try:
+
+            self._max_entries = int(max_entries)
+
+        except (ValueError, TypeError):
+
+            self._max_entries = 300
+
+
+
+        cull_frequency = params.get("cull_frequency", options.get("CULL_FREQUENCY", 3))
+
+        try:
+
+            self._cull_frequency = int(cull_frequency)
+
+        except (ValueError, TypeError):
+
+            self._cull_frequency = 3
+
+
+
+        self.key_prefix = params.get("KEY_PREFIX", "")
+
+        self.version = params.get("VERSION", 1)
+
+        self.key_func = get_key_func(params.get("KEY_FUNCTION"))
+
+
+
+    def get_backend_timeout(self, timeout=DEFAULT_TIMEOUT):
+
+        
+
+        if timeout == DEFAULT_TIMEOUT:
+
+            timeout = self.default_timeout
+
+        elif timeout == 0:
+
+                                                                       
+
+            timeout = -1
+
+        return None if timeout is None else time.time() + timeout
+
+
+
+    def make_key(self, key, version=None):
+
+        
+
+        if version is None:
+
+            version = self.version
+
+
+
+        return self.key_func(key, self.key_prefix, version)
+
+
+
+    def validate_key(self, key):
+
+        
+
+        for warning in memcache_key_warnings(key):
+
+            warnings.warn(warning, CacheKeyWarning)
+
+
+
+    def make_and_validate_key(self, key, version=None):
+
+        
+
+        key = self.make_key(key, version=version)
+
+        self.validate_key(key)
+
+        return key
+
+
+
+    def add(self, key, value, timeout=DEFAULT_TIMEOUT, version=None):
+
+        
+
+        raise NotImplementedError(
+
+            "subclasses of BaseCache must provide an add() method"
+
+        )
+
+
+
+    async def aadd(self, key, value, timeout=DEFAULT_TIMEOUT, version=None):
+
+        return await sync_to_async(self.add, thread_sensitive=True)(
+
+            key, value, timeout, version
+
+        )
+
+
+
+    def get(self, key, default=None, version=None):
+
+        
+
+        raise NotImplementedError("subclasses of BaseCache must provide a get() method")
+
+
+
+    async def aget(self, key, default=None, version=None):
+
+        return await sync_to_async(self.get, thread_sensitive=True)(
+
+            key, default, version
+
+        )
+
+
+
+    def set(self, key, value, timeout=DEFAULT_TIMEOUT, version=None):
+
+        
+
+        raise NotImplementedError("subclasses of BaseCache must provide a set() method")
+
+
+
+    async def aset(self, key, value, timeout=DEFAULT_TIMEOUT, version=None):
+
+        return await sync_to_async(self.set, thread_sensitive=True)(
+
+            key, value, timeout, version
+
+        )
+
+
+
+    def touch(self, key, timeout=DEFAULT_TIMEOUT, version=None):
+
+        
+
+        raise NotImplementedError(
+
+            "subclasses of BaseCache must provide a touch() method"
+
+        )
+
+
+
+    async def atouch(self, key, timeout=DEFAULT_TIMEOUT, version=None):
+
+        return await sync_to_async(self.touch, thread_sensitive=True)(
+
+            key, timeout, version
+
+        )
+
+
+
+    def delete(self, key, version=None):
+
+        
+
+        raise NotImplementedError(
+
+            "subclasses of BaseCache must provide a delete() method"
+
+        )
+
+
+
+    async def adelete(self, key, version=None):
+
+        return await sync_to_async(self.delete, thread_sensitive=True)(key, version)
+
+
+
+    def get_many(self, keys, version=None):
+
+        
+
+        d = {}
+
+        for k in keys:
+
+            val = self.get(k, self._missing_key, version=version)
+
+            if val is not self._missing_key:
+
+                d[k] = val
+
+        return d
+
+
+
+    async def aget_many(self, keys, version=None):
+
+        
+
+        d = {}
+
+        for k in keys:
+
+            val = await self.aget(k, self._missing_key, version=version)
+
+            if val is not self._missing_key:
+
+                d[k] = val
+
+        return d
+
+
+
+    def get_or_set(self, key, default, timeout=DEFAULT_TIMEOUT, version=None):
+
+        
+
+        val = self.get(key, self._missing_key, version=version)
+
+        if val is self._missing_key:
+
+            if callable(default):
+
+                default = default()
+
+            self.add(key, default, timeout=timeout, version=version)
+
+                                                                               
+
+                                                                        
+
+            return self.get(key, default, version=version)
+
+        return val
+
+
+
+    async def aget_or_set(self, key, default, timeout=DEFAULT_TIMEOUT, version=None):
+
+        
+
+        val = await self.aget(key, self._missing_key, version=version)
+
+        if val is self._missing_key:
+
+            if callable(default):
+
+                default = default()
+
+            await self.aadd(key, default, timeout=timeout, version=version)
+
+                                                                               
+
+                                                                          
+
+            return await self.aget(key, default, version=version)
+
+        return val
+
+
+
+    def has_key(self, key, version=None):
+
+        
+
+        return (
+
+            self.get(key, self._missing_key, version=version) is not self._missing_key
+
+        )
+
+
+
+    async def ahas_key(self, key, version=None):
+
+        return (
+
+            await self.aget(key, self._missing_key, version=version)
+
+            is not self._missing_key
+
+        )
+
+
+
+    def incr(self, key, delta=1, version=None):
+
+        
+
+        value = self.get(key, self._missing_key, version=version)
+
+        if value is self._missing_key:
+
+            raise ValueError("Key '%s' not found" % key)
+
+        new_value = value + delta
+
+        self.set(key, new_value, version=version)
+
+        return new_value
+
+
+
+    async def aincr(self, key, delta=1, version=None):
+
+        
+
+        value = await self.aget(key, self._missing_key, version=version)
+
+        if value is self._missing_key:
+
+            raise ValueError("Key '%s' not found" % key)
+
+        new_value = value + delta
+
+        await self.aset(key, new_value, version=version)
+
+        return new_value
+
+
+
+    def decr(self, key, delta=1, version=None):
+
+        
+
+        return self.incr(key, -delta, version=version)
+
+
+
+    async def adecr(self, key, delta=1, version=None):
+
+        return await self.aincr(key, -delta, version=version)
+
+
+
+    def __contains__(self, key):
+
+        
+
+                                                                          
+
+                                                                         
+
+                                     
+
+        return self.has_key(key)
+
+
+
+    def set_many(self, data, timeout=DEFAULT_TIMEOUT, version=None):
+
+        
+
+        for key, value in data.items():
+
+            self.set(key, value, timeout=timeout, version=version)
+
+        return []
+
+
+
+    async def aset_many(self, data, timeout=DEFAULT_TIMEOUT, version=None):
+
+        for key, value in data.items():
+
+            await self.aset(key, value, timeout=timeout, version=version)
+
+        return []
+
+
+
+    def delete_many(self, keys, version=None):
+
+        
+
+        for key in keys:
+
+            self.delete(key, version=version)
+
+
+
+    async def adelete_many(self, keys, version=None):
+
+        for key in keys:
+
+            await self.adelete(key, version=version)
+
+
+
+    def clear(self):
+
+        
+
+        raise NotImplementedError(
+
+            "subclasses of BaseCache must provide a clear() method"
+
+        )
+
+
+
+    async def aclear(self):
+
+        return await sync_to_async(self.clear, thread_sensitive=True)()
+
+
+
+    def incr_version(self, key, delta=1, version=None):
+
+        
+
+        if version is None:
+
+            version = self.version
+
+
+
+        value = self.get(key, self._missing_key, version=version)
+
+        if value is self._missing_key:
+
+            raise ValueError("Key '%s' not found" % key)
+
+
+
+        self.set(key, value, version=version + delta)
+
+        self.delete(key, version=version)
+
+        return version + delta
+
+
+
+    async def aincr_version(self, key, delta=1, version=None):
+
+        
+
+        if version is None:
+
+            version = self.version
+
+
+
+        value = await self.aget(key, self._missing_key, version=version)
+
+        if value is self._missing_key:
+
+            raise ValueError("Key '%s' not found" % key)
+
+
+
+        await self.aset(key, value, version=version + delta)
+
+        await self.adelete(key, version=version)
+
+        return version + delta
+
+
+
+    def decr_version(self, key, delta=1, version=None):
+
+        
+
+        return self.incr_version(key, -delta, version)
+
+
+
+    async def adecr_version(self, key, delta=1, version=None):
+
+        return await self.aincr_version(key, -delta, version)
+
+
+
+    def close(self, **kwargs):
+
+        
+
+        pass
+
+
+
+    async def aclose(self, **kwargs):
+
+        pass
+
+
+
+
+
+memcached_error_chars_re = _lazy_re_compile(r"[\x00-\x20\x7f]")
+
+
+
+
+
+def memcache_key_warnings(key):
+
+    if len(key) > MEMCACHE_MAX_KEY_LENGTH:
+
+        yield (
+
+            "Cache key will cause errors if used with memcached: %r "
+
+            "(longer than %s)" % (key, MEMCACHE_MAX_KEY_LENGTH)
+
+        )
+
+    if memcached_error_chars_re.search(key):
+
+        yield (
+
+            "Cache key contains characters that will cause errors if used with "
+
+            f"memcached: {key!r}"
+
+        )
+

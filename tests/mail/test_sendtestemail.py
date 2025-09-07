@@ -1,0 +1,182 @@
+from django.core import mail
+
+from django.core.management import CommandError, call_command
+
+from django.test import SimpleTestCase, override_settings
+
+
+
+
+
+@override_settings(
+
+    ADMINS=["admin@example.com", "admin_and_manager@example.com"],
+
+    MANAGERS=["manager@example.com", "admin_and_manager@example.com"],
+
+)
+
+class SendTestEmailManagementCommand(SimpleTestCase):
+
+    
+
+
+
+    def test_single_receiver(self):
+
+        
+
+        recipient = "joe@example.com"
+
+        call_command("sendtestemail", recipient)
+
+        self.assertEqual(len(mail.outbox), 1)
+
+        mail_message = mail.outbox[0]
+
+        self.assertEqual(mail_message.subject[0:15], "Test email from")
+
+        self.assertEqual(mail_message.recipients(), [recipient])
+
+
+
+    def test_multiple_receivers(self):
+
+        
+
+        recipients = ["joe@example.com", "jane@example.com"]
+
+        call_command("sendtestemail", recipients[0], recipients[1])
+
+        self.assertEqual(len(mail.outbox), 1)
+
+        mail_message = mail.outbox[0]
+
+        self.assertEqual(mail_message.subject[0:15], "Test email from")
+
+        self.assertEqual(
+
+            sorted(mail_message.recipients()),
+
+            [
+
+                "jane@example.com",
+
+                "joe@example.com",
+
+            ],
+
+        )
+
+
+
+    def test_missing_receivers(self):
+
+        
+
+        msg = (
+
+            "You must specify some email recipients, or pass the --managers or "
+
+            "--admin options."
+
+        )
+
+        with self.assertRaisesMessage(CommandError, msg):
+
+            call_command("sendtestemail")
+
+
+
+    def test_manager_receivers(self):
+
+        
+
+        call_command("sendtestemail", "--managers")
+
+        self.assertEqual(len(mail.outbox), 1)
+
+        mail_message = mail.outbox[0]
+
+        self.assertEqual(
+
+            sorted(mail_message.recipients()),
+
+            [
+
+                "admin_and_manager@example.com",
+
+                "manager@example.com",
+
+            ],
+
+        )
+
+
+
+    def test_admin_receivers(self):
+
+        
+
+        call_command("sendtestemail", "--admins")
+
+        self.assertEqual(len(mail.outbox), 1)
+
+        mail_message = mail.outbox[0]
+
+        self.assertEqual(
+
+            sorted(mail_message.recipients()),
+
+            [
+
+                "admin@example.com",
+
+                "admin_and_manager@example.com",
+
+            ],
+
+        )
+
+
+
+    def test_manager_and_admin_receivers(self):
+
+        
+
+        call_command("sendtestemail", "--managers", "--admins")
+
+        self.assertEqual(len(mail.outbox), 2)
+
+        manager_mail = mail.outbox[0]
+
+        self.assertEqual(
+
+            sorted(manager_mail.recipients()),
+
+            [
+
+                "admin_and_manager@example.com",
+
+                "manager@example.com",
+
+            ],
+
+        )
+
+        admin_mail = mail.outbox[1]
+
+        self.assertEqual(
+
+            sorted(admin_mail.recipients()),
+
+            [
+
+                "admin@example.com",
+
+                "admin_and_manager@example.com",
+
+            ],
+
+        )
+

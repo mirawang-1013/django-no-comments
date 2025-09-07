@@ -1,0 +1,360 @@
+
+
+
+
+import os
+
+
+
+from django.contrib.gis.db import models
+
+from django.contrib.gis.db.models.functions import Area, Distance
+
+from django.contrib.gis.measure import D
+
+from django.core.exceptions import ValidationError
+
+from django.db import NotSupportedError, connection
+
+from django.db.models.functions import Cast
+
+from django.test import TestCase, skipIfDBFeature, skipUnlessDBFeature
+
+from django.test.utils import CaptureQueriesContext
+
+
+
+from ..utils import FuncTestMixin
+
+from .models import City, CityUnique, County, Zipcode
+
+
+
+
+
+class GeographyTest(TestCase):
+
+    fixtures = ["initial"]
+
+
+
+    def test01_fixture_load(self):
+
+        
+
+        self.assertEqual(8, City.objects.count())
+
+
+
+    @skipUnlessDBFeature("supports_distances_lookups", "supports_distance_geodetic")
+
+    def test02_distance_lookup(self):
+
+        
+
+        z = Zipcode.objects.get(code="77002")
+
+        cities1 = list(
+
+            City.objects.filter(point__distance_lte=(z.poly, D(mi=500)))
+
+            .order_by("name")
+
+            .values_list("name", flat=True)
+
+        )
+
+        cities2 = list(
+
+            City.objects.filter(point__dwithin=(z.poly, D(mi=500)))
+
+            .order_by("name")
+
+            .values_list("name", flat=True)
+
+        )
+
+        for cities in [cities1, cities2]:
+
+            self.assertEqual(["Dallas", "Houston", "Oklahoma City"], cities)
+
+
+
+    @skipUnlessDBFeature("supports_geography", "supports_geometry_field_unique_index")
+
+    def test_geography_unique(self):
+
+        
+
+        htown = City.objects.get(name="Houston")
+
+        CityUnique.objects.create(point=htown.point)
+
+        duplicate = CityUnique(point=htown.point)
+
+        msg = "City unique with this Point already exists."
+
+        with self.assertRaisesMessage(ValidationError, msg):
+
+            duplicate.validate_unique()
+
+
+
+    @skipUnlessDBFeature("supports_geography")
+
+    def test_operators_functions_unavailable_for_geography(self):
+
+        
+
+        z = Zipcode.objects.get(code="77002")
+
+        point_field = "%s.%s::geometry" % (
+
+            connection.ops.quote_name(City._meta.db_table),
+
+            connection.ops.quote_name("point"),
+
+        )
+
+                    
+
+        qs = City.objects.filter(point__within=z.poly)
+
+        with CaptureQueriesContext(connection) as ctx:
+
+            self.assertEqual(qs.count(), 1)
+
+        self.assertIn(f"ST_Within({point_field}", ctx.captured_queries[0]["sql"])
+
+                     
+
+        qs = City.objects.filter(point__contained=z.poly)
+
+        with CaptureQueriesContext(connection) as ctx:
+
+            self.assertEqual(qs.count(), 1)
+
+        self.assertIn(f"{point_field} @", ctx.captured_queries[0]["sql"])
+
+                      
+
+        htown = City.objects.get(name="Houston")
+
+        qs = City.objects.filter(point__exact=htown.point)
+
+        with CaptureQueriesContext(connection) as ctx:
+
+            self.assertEqual(qs.count(), 1)
+
+        self.assertIn(f"{point_field} ~=", ctx.captured_queries[0]["sql"])
+
+
+
+    def test05_geography_layermapping(self):
+
+        
+
+                                                                            
+
+                                                       
+
+        from django.contrib.gis.utils import LayerMapping
+
+
+
+                                                       
+
+        shp_path = os.path.realpath(
+
+            os.path.join(os.path.dirname(__file__), "..", "data")
+
+        )
+
+        co_shp = os.path.join(shp_path, "counties", "counties.shp")
+
+        co_mapping = {
+
+            "name": "Name",
+
+            "state": "State",
+
+            "mpoly": "MULTIPOLYGON",
+
+        }
+
+                                                                      
+
+        names = ["Bexar", "Galveston", "Harris", "Honolulu", "Pueblo"]
+
+        num_polys = [1, 2, 1, 19, 1]                                
+
+        st_names = ["Texas", "Texas", "Texas", "Hawaii", "Colorado"]
+
+
+
+        lm = LayerMapping(County, co_shp, co_mapping, source_srs=4269, unique="name")
+
+        lm.save(silent=True, strict=True)
+
+
+
+        for c, name, num_poly, state in zip(
+
+            County.objects.order_by("name"), names, num_polys, st_names
+
+        ):
+
+            self.assertEqual(4326, c.mpoly.srid)
+
+            self.assertEqual(num_poly, len(c.mpoly))
+
+            self.assertEqual(name, c.name)
+
+            self.assertEqual(state, c.state)
+
+
+
+
+
+class GeographyFunctionTests(FuncTestMixin, TestCase):
+
+    fixtures = ["initial"]
+
+
+
+    @skipUnlessDBFeature("supports_extent_aggr")
+
+    def test_cast_aggregate(self):
+
+        
+
+        if not connection.features.supports_geography:
+
+            self.skipTest("This test needs geography support")
+
+        expected = (
+
+            -96.8016128540039,
+
+            29.7633724212646,
+
+            -95.3631439208984,
+
+            32.782058715820,
+
+        )
+
+        res = City.objects.filter(name__in=("Houston", "Dallas")).aggregate(
+
+            extent=models.Extent(Cast("point", models.PointField()))
+
+        )
+
+        for val, exp in zip(res["extent"], expected):
+
+            self.assertAlmostEqual(exp, val, 4)
+
+
+
+    @skipUnlessDBFeature("has_Distance_function", "supports_distance_geodetic")
+
+    def test_distance_function(self):
+
+        
+
+        if connection.ops.oracle:
+
+            ref_dists = [0, 4899.68, 8081.30, 9115.15]
+
+        elif connection.ops.spatialite:
+
+            if connection.ops.spatial_version < (5,):
+
+                                                                           
+
+                                                 
+
+                ref_dists = [326.61, 4899.68, 8081.30, 9115.15]
+
+            else:
+
+                ref_dists = [0, 4899.68, 8081.30, 9115.15]
+
+        else:
+
+            ref_dists = [0, 4891.20, 8071.64, 9123.95]
+
+        htown = City.objects.get(name="Houston")
+
+        qs = Zipcode.objects.annotate(
+
+            distance=Distance("poly", htown.point),
+
+            distance2=Distance(htown.point, "poly"),
+
+        )
+
+        for z, ref in zip(qs, ref_dists):
+
+            self.assertAlmostEqual(z.distance.m, ref, 2)
+
+
+
+        if connection.ops.postgis:
+
+                                                                               
+
+            ref_dists = [0, 4899.68, 8081.30, 9115.15]
+
+        for z, ref in zip(qs, ref_dists):
+
+            self.assertAlmostEqual(z.distance2.m, ref, 2)
+
+
+
+        if not connection.ops.spatialite:
+
+                                                       
+
+            hzip = Zipcode.objects.get(code="77002")
+
+            self.assertEqual(qs.get(distance__lte=0), hzip)
+
+
+
+    @skipUnlessDBFeature("has_Area_function", "supports_area_geodetic")
+
+    def test_geography_area(self):
+
+        
+
+                                                                       
+
+        z = Zipcode.objects.annotate(area=Area("poly")).get(code="77002")
+
+                                                                        
+
+                                                                     
+
+        rounded_value = z.area.sq_m
+
+        rounded_value -= z.area.sq_m % 1000
+
+        self.assertEqual(rounded_value, 5439000)
+
+
+
+    @skipUnlessDBFeature("has_Area_function")
+
+    @skipIfDBFeature("supports_area_geodetic")
+
+    def test_geodetic_area_raises_if_not_supported(self):
+
+        with self.assertRaisesMessage(
+
+            NotSupportedError, "Area on geodetic coordinate systems not supported."
+
+        ):
+
+            Zipcode.objects.annotate(area=Area("poly")).get(code="77002")
+

@@ -1,0 +1,6 @@
+def view(request):
+
+    
+
+    pass
+

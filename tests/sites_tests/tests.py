@@ -1,0 +1,656 @@
+from django.apps import apps
+
+from django.apps.registry import Apps
+
+from django.conf import settings
+
+from django.contrib.sites import models
+
+from django.contrib.sites.checks import check_site_id
+
+from django.contrib.sites.management import create_default_site
+
+from django.contrib.sites.middleware import CurrentSiteMiddleware
+
+from django.contrib.sites.models import Site, clear_site_cache
+
+from django.contrib.sites.requests import RequestSite
+
+from django.contrib.sites.shortcuts import get_current_site
+
+from django.core import checks
+
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
+
+from django.db.models.signals import post_migrate
+
+from django.http import HttpRequest, HttpResponse
+
+from django.test import SimpleTestCase, TestCase, modify_settings, override_settings
+
+from django.test.utils import captured_stdout
+
+
+
+
+
+@modify_settings(INSTALLED_APPS={"append": "django.contrib.sites"})
+
+class SitesFrameworkTests(TestCase):
+
+    databases = {"default", "other"}
+
+
+
+    @classmethod
+
+    def setUpTestData(cls):
+
+        cls.site = Site(id=settings.SITE_ID, domain="example.com", name="example.com")
+
+        cls.site.save()
+
+
+
+    def setUp(self):
+
+        Site.objects.clear_cache()
+
+        self.addCleanup(Site.objects.clear_cache)
+
+
+
+    def test_site_manager(self):
+
+                                                                             
+
+        s = Site.objects.get_current()
+
+        self.assertIsInstance(s, Site)
+
+        s.delete()
+
+        with self.assertRaises(ObjectDoesNotExist):
+
+            Site.objects.get_current()
+
+
+
+    def test_site_cache(self):
+
+                                                                         
+
+                                                   
+
+        site = Site.objects.get_current()
+
+        self.assertEqual("example.com", site.name)
+
+        s2 = Site.objects.get(id=settings.SITE_ID)
+
+        s2.name = "Example site"
+
+        s2.save()
+
+        site = Site.objects.get_current()
+
+        self.assertEqual("Example site", site.name)
+
+
+
+    def test_delete_all_sites_clears_cache(self):
+
+                                                                 
+
+                                                                   
+
+        self.assertIsInstance(Site.objects.get_current(), Site)
+
+        Site.objects.all().delete()
+
+        with self.assertRaises(Site.DoesNotExist):
+
+            Site.objects.get_current()
+
+
+
+    @override_settings(ALLOWED_HOSTS=["example.com"])
+
+    def test_get_current_site(self):
+
+                                             
+
+        request = HttpRequest()
+
+        request.META = {
+
+            "SERVER_NAME": "example.com",
+
+            "SERVER_PORT": "80",
+
+        }
+
+        site = get_current_site(request)
+
+        self.assertIsInstance(site, Site)
+
+        self.assertEqual(site.id, settings.SITE_ID)
+
+
+
+                                                                    
+
+                                       
+
+        site.delete()
+
+        with self.assertRaises(ObjectDoesNotExist):
+
+            get_current_site(request)
+
+
+
+                                                                           
+
+        with self.modify_settings(INSTALLED_APPS={"remove": "django.contrib.sites"}):
+
+            site = get_current_site(request)
+
+            self.assertIsInstance(site, RequestSite)
+
+            self.assertEqual(site.name, "example.com")
+
+
+
+    @override_settings(SITE_ID=None, ALLOWED_HOSTS=["example.com"])
+
+    def test_get_current_site_no_site_id(self):
+
+        request = HttpRequest()
+
+        request.META = {
+
+            "SERVER_NAME": "example.com",
+
+            "SERVER_PORT": "80",
+
+        }
+
+        del settings.SITE_ID
+
+        site = get_current_site(request)
+
+        self.assertEqual(site.name, "example.com")
+
+
+
+    @override_settings(SITE_ID=None, ALLOWED_HOSTS=["example.com"])
+
+    def test_get_current_site_host_with_trailing_dot(self):
+
+        
+
+        request = HttpRequest()
+
+        request.META = {
+
+            "SERVER_NAME": "example.com.",
+
+            "SERVER_PORT": "80",
+
+        }
+
+        site = get_current_site(request)
+
+        self.assertEqual(site.name, "example.com")
+
+
+
+    @override_settings(SITE_ID=None, ALLOWED_HOSTS=["example.com", "example.net"])
+
+    def test_get_current_site_no_site_id_and_handle_port_fallback(self):
+
+        request = HttpRequest()
+
+        s1 = self.site
+
+        s2 = Site.objects.create(domain="example.com:80", name="example.com:80")
+
+
+
+                                  
+
+        request.META = {"HTTP_HOST": "example.com"}
+
+        site = get_current_site(request)
+
+        self.assertEqual(site, s1)
+
+
+
+                                                                 
+
+        request.META = {"HTTP_HOST": "example.com:80"}
+
+        site = get_current_site(request)
+
+        self.assertEqual(site, s2)
+
+
+
+                                                                 
+
+        request.META = {"HTTP_HOST": "example.com:81"}
+
+        site = get_current_site(request)
+
+        self.assertEqual(site, s1)
+
+
+
+                                              
+
+        request.META = {"HTTP_HOST": "example.net"}
+
+        with self.assertRaises(ObjectDoesNotExist):
+
+            get_current_site(request)
+
+
+
+                                                                  
+
+        with self.modify_settings(INSTALLED_APPS={"remove": "django.contrib.sites"}):
+
+            request.META = {"HTTP_HOST": "example.com"}
+
+            site = get_current_site(request)
+
+            self.assertEqual(site.name, "example.com")
+
+
+
+            request.META = {"HTTP_HOST": "example.com:80"}
+
+            site = get_current_site(request)
+
+            self.assertEqual(site.name, "example.com:80")
+
+
+
+    def test_domain_name_with_whitespaces(self):
+
+                               
+
+                                                                    
+
+        site = Site(name="test name", domain="test test")
+
+        with self.assertRaises(ValidationError):
+
+            site.full_clean()
+
+        site.domain = "test\ttest"
+
+        with self.assertRaises(ValidationError):
+
+            site.full_clean()
+
+        site.domain = "test\ntest"
+
+        with self.assertRaises(ValidationError):
+
+            site.full_clean()
+
+
+
+    @override_settings(ALLOWED_HOSTS=["example.com"])
+
+    def test_clear_site_cache(self):
+
+        request = HttpRequest()
+
+        request.META = {
+
+            "SERVER_NAME": "example.com",
+
+            "SERVER_PORT": "80",
+
+        }
+
+        self.assertEqual(models.SITE_CACHE, {})
+
+        get_current_site(request)
+
+        expected_cache = {self.site.id: self.site}
+
+        self.assertEqual(models.SITE_CACHE, expected_cache)
+
+
+
+        with self.settings(SITE_ID=None):
+
+            get_current_site(request)
+
+
+
+        expected_cache.update({self.site.domain: self.site})
+
+        self.assertEqual(models.SITE_CACHE, expected_cache)
+
+
+
+        clear_site_cache(Site, instance=self.site, using="default")
+
+        self.assertEqual(models.SITE_CACHE, {})
+
+
+
+    @override_settings(SITE_ID=None, ALLOWED_HOSTS=["example2.com"])
+
+    def test_clear_site_cache_domain(self):
+
+        site = Site.objects.create(name="example2.com", domain="example2.com")
+
+        request = HttpRequest()
+
+        request.META = {
+
+            "SERVER_NAME": "example2.com",
+
+            "SERVER_PORT": "80",
+
+        }
+
+        get_current_site(request)                               
+
+        expected_cache = {site.domain: site}
+
+        self.assertEqual(models.SITE_CACHE, expected_cache)
+
+
+
+                                                                             
+
+        clear_site_cache(Site, instance=site, using="other")
+
+        self.assertEqual(models.SITE_CACHE, expected_cache)
+
+                                       
+
+        clear_site_cache(Site, instance=site, using="default")
+
+        self.assertEqual(models.SITE_CACHE, {})
+
+
+
+    def test_unique_domain(self):
+
+        site = Site(domain=self.site.domain)
+
+        msg = "Site with this Domain name already exists."
+
+        with self.assertRaisesMessage(ValidationError, msg):
+
+            site.validate_unique()
+
+
+
+    def test_site_natural_key(self):
+
+        self.assertEqual(Site.objects.get_by_natural_key(self.site.domain), self.site)
+
+        self.assertEqual(self.site.natural_key(), (self.site.domain,))
+
+
+
+    @override_settings(SITE_ID="1")
+
+    def test_check_site_id(self):
+
+        self.assertEqual(
+
+            check_site_id(None),
+
+            [
+
+                checks.Error(
+
+                    msg="The SITE_ID setting must be an integer",
+
+                    id="sites.E101",
+
+                ),
+
+            ],
+
+        )
+
+
+
+    def test_valid_site_id(self):
+
+        for site_id in [1, None]:
+
+            with self.subTest(site_id=site_id), self.settings(SITE_ID=site_id):
+
+                self.assertEqual(check_site_id(None), [])
+
+
+
+
+
+@override_settings(ALLOWED_HOSTS=["example.com"])
+
+class RequestSiteTests(SimpleTestCase):
+
+    def setUp(self):
+
+        request = HttpRequest()
+
+        request.META = {"HTTP_HOST": "example.com"}
+
+        self.site = RequestSite(request)
+
+
+
+    def test_init_attributes(self):
+
+        self.assertEqual(self.site.domain, "example.com")
+
+        self.assertEqual(self.site.name, "example.com")
+
+
+
+    def test_str(self):
+
+        self.assertEqual(str(self.site), "example.com")
+
+
+
+    def test_save(self):
+
+        msg = "RequestSite cannot be saved."
+
+        with self.assertRaisesMessage(NotImplementedError, msg):
+
+            self.site.save()
+
+
+
+    def test_delete(self):
+
+        msg = "RequestSite cannot be deleted."
+
+        with self.assertRaisesMessage(NotImplementedError, msg):
+
+            self.site.delete()
+
+
+
+
+
+class JustOtherRouter:
+
+    def allow_migrate(self, db, app_label, **hints):
+
+        return db == "other"
+
+
+
+
+
+@modify_settings(INSTALLED_APPS={"append": "django.contrib.sites"})
+
+class CreateDefaultSiteTests(TestCase):
+
+    databases = {"default", "other"}
+
+
+
+    @classmethod
+
+    def setUpTestData(cls):
+
+                                                                           
+
+        Site.objects.all().delete()
+
+
+
+    def setUp(self):
+
+        self.app_config = apps.get_app_config("sites")
+
+
+
+    def test_basic(self):
+
+        
+
+        with captured_stdout() as stdout:
+
+            create_default_site(self.app_config)
+
+        self.assertEqual(Site.objects.count(), 1)
+
+        self.assertIn("Creating example.com", stdout.getvalue())
+
+
+
+        with captured_stdout() as stdout:
+
+            create_default_site(self.app_config)
+
+        self.assertEqual(Site.objects.count(), 1)
+
+        self.assertEqual("", stdout.getvalue())
+
+
+
+    @override_settings(DATABASE_ROUTERS=[JustOtherRouter()])
+
+    def test_multi_db_with_router(self):
+
+        
+
+        create_default_site(self.app_config, using="default", verbosity=0)
+
+        create_default_site(self.app_config, using="other", verbosity=0)
+
+        self.assertFalse(Site.objects.using("default").exists())
+
+        self.assertTrue(Site.objects.using("other").exists())
+
+
+
+    def test_multi_db(self):
+
+        create_default_site(self.app_config, using="default", verbosity=0)
+
+        create_default_site(self.app_config, using="other", verbosity=0)
+
+        self.assertTrue(Site.objects.using("default").exists())
+
+        self.assertTrue(Site.objects.using("other").exists())
+
+
+
+    def test_save_another(self):
+
+        
+
+        create_default_site(self.app_config, verbosity=0)
+
+        Site(domain="example2.com", name="example2.com").save()
+
+
+
+    def test_signal(self):
+
+        
+
+        post_migrate.send(
+
+            sender=self.app_config, app_config=self.app_config, verbosity=0
+
+        )
+
+        self.assertTrue(Site.objects.exists())
+
+
+
+    @override_settings(SITE_ID=35696)
+
+    def test_custom_site_id(self):
+
+        
+
+        create_default_site(self.app_config, verbosity=0)
+
+        self.assertEqual(Site.objects.get().pk, 35696)
+
+
+
+    @override_settings()                                           
+
+    def test_no_site_id(self):
+
+        
+
+        del settings.SITE_ID
+
+        create_default_site(self.app_config, verbosity=0)
+
+        self.assertEqual(Site.objects.get().pk, 1)
+
+
+
+    def test_unavailable_site_model(self):
+
+        
+
+        apps = Apps()
+
+        create_default_site(self.app_config, verbosity=0, apps=apps)
+
+        self.assertFalse(Site.objects.exists())
+
+
+
+
+
+class MiddlewareTest(TestCase):
+
+    def test_request(self):
+
+        def get_response(request):
+
+            return HttpResponse(str(request.site.id))
+
+
+
+        response = CurrentSiteMiddleware(get_response)(HttpRequest())
+
+        self.assertContains(response, settings.SITE_ID)
+

@@ -1,0 +1,754 @@
+from collections import defaultdict, namedtuple
+
+
+
+from django.contrib.gis import forms, gdal
+
+from django.contrib.gis.db.models.proxy import SpatialProxy
+
+from django.contrib.gis.gdal.error import GDALException
+
+from django.contrib.gis.geos import (
+
+    GeometryCollection,
+
+    GEOSException,
+
+    GEOSGeometry,
+
+    LineString,
+
+    MultiLineString,
+
+    MultiPoint,
+
+    MultiPolygon,
+
+    Point,
+
+    Polygon,
+
+)
+
+from django.core.exceptions import ImproperlyConfigured
+
+from django.db.models import Field
+
+from django.utils.translation import gettext_lazy as _
+
+
+
+                                                                          
+
+                                                                              
+
+                                                          
+
+_srid_cache = defaultdict(dict)
+
+
+
+
+
+SRIDCacheEntry = namedtuple(
+
+    "SRIDCacheEntry", ["units", "units_name", "spheroid", "geodetic"]
+
+)
+
+
+
+
+
+def get_srid_info(srid, connection):
+
+    
+
+    from django.contrib.gis.gdal import SpatialReference
+
+
+
+    try:
+
+                                                          
+
+        SpatialRefSys = connection.ops.spatial_ref_sys()
+
+    except NotImplementedError:
+
+        SpatialRefSys = None
+
+
+
+    alias, get_srs = (
+
+        (
+
+            connection.alias,
+
+            lambda srid: SpatialRefSys.objects.using(connection.alias)
+
+            .get(srid=srid)
+
+            .srs,
+
+        )
+
+        if SpatialRefSys
+
+        else (None, SpatialReference)
+
+    )
+
+    if srid not in _srid_cache[alias]:
+
+        srs = get_srs(srid)
+
+        units, units_name = srs.units
+
+        _srid_cache[alias][srid] = SRIDCacheEntry(
+
+            units=units,
+
+            units_name=units_name,
+
+            spheroid='SPHEROID["%s",%s,%s]'
+
+            % (srs["spheroid"], srs.semi_major, srs.inverse_flattening),
+
+            geodetic=srs.geographic,
+
+        )
+
+
+
+    return _srid_cache[alias][srid]
+
+
+
+
+
+class BaseSpatialField(Field):
+
+    
+
+
+
+    description = _("The base GIS field.")
+
+    empty_strings_allowed = False
+
+
+
+    def __init__(self, verbose_name=None, srid=4326, spatial_index=True, **kwargs):
+
+        
+
+
+
+                                                                               
+
+        self.spatial_index = spatial_index
+
+
+
+                                                                          
+
+                                                                      
+
+        self.srid = srid
+
+
+
+                                                                       
+
+                                                            
+
+        kwargs["verbose_name"] = verbose_name
+
+
+
+        super().__init__(**kwargs)
+
+
+
+    def deconstruct(self):
+
+        name, path, args, kwargs = super().deconstruct()
+
+                                                                               
+
+                                
+
+        kwargs["srid"] = self.srid
+
+        if self.spatial_index is not True:
+
+            kwargs["spatial_index"] = self.spatial_index
+
+        return name, path, args, kwargs
+
+
+
+    def db_type(self, connection):
+
+        return connection.ops.geo_db_type(self)
+
+
+
+    def spheroid(self, connection):
+
+        return get_srid_info(self.srid, connection).spheroid
+
+
+
+    def units(self, connection):
+
+        return get_srid_info(self.srid, connection).units
+
+
+
+    def units_name(self, connection):
+
+        return get_srid_info(self.srid, connection).units_name
+
+
+
+    def geodetic(self, connection):
+
+        
+
+        return get_srid_info(self.srid, connection).geodetic
+
+
+
+    def get_placeholder(self, value, compiler, connection):
+
+        
+
+        return connection.ops.get_geom_placeholder(self, value, compiler)
+
+
+
+    def get_srid(self, obj):
+
+        
+
+        srid = obj.srid                           
+
+        if srid is None or self.srid == -1 or (srid == -1 and self.srid != -1):
+
+            return self.srid
+
+        else:
+
+            return srid
+
+
+
+    def get_db_prep_value(self, value, connection, *args, **kwargs):
+
+        if value is None:
+
+            return None
+
+        return connection.ops.Adapter(
+
+            super().get_db_prep_value(value, connection, *args, **kwargs),
+
+            **(
+
+                {"geography": True}
+
+                if self.geography and connection.features.supports_geography
+
+                else {}
+
+            ),
+
+        )
+
+
+
+    def get_raster_prep_value(self, value, is_candidate):
+
+        
+
+        if isinstance(value, gdal.GDALRaster):
+
+            return value
+
+        elif is_candidate:
+
+            try:
+
+                return gdal.GDALRaster(value)
+
+            except GDALException:
+
+                pass
+
+        elif isinstance(value, dict):
+
+            try:
+
+                return gdal.GDALRaster(value)
+
+            except GDALException:
+
+                raise ValueError(
+
+                    "Couldn't create spatial object from lookup value '%s'." % value
+
+                )
+
+
+
+    def get_prep_value(self, value):
+
+        obj = super().get_prep_value(value)
+
+        if obj is None:
+
+            return None
+
+                                                                              
+
+                                      
+
+        if isinstance(obj, GEOSGeometry):
+
+            pass
+
+        else:
+
+                                                                       
+
+                       
+
+            is_candidate = isinstance(obj, (bytes, str)) or hasattr(
+
+                obj, "__geo_interface__"
+
+            )
+
+                                                 
+
+            raster = self.get_raster_prep_value(obj, is_candidate)
+
+
+
+            if raster:
+
+                obj = raster
+
+            elif is_candidate:
+
+                try:
+
+                    obj = GEOSGeometry(obj)
+
+                except (GEOSException, GDALException):
+
+                    raise ValueError(
+
+                        "Couldn't create spatial object from lookup value '%s'." % obj
+
+                    )
+
+            else:
+
+                raise ValueError(
+
+                    "Cannot use object with type %s for a spatial lookup parameter."
+
+                    % type(obj).__name__
+
+                )
+
+
+
+                                   
+
+        obj.srid = self.get_srid(obj)
+
+        return obj
+
+
+
+
+
+class GeometryField(BaseSpatialField):
+
+    
+
+
+
+    description = _(
+
+        "The base Geometry field — maps to the OpenGIS Specification Geometry type."
+
+    )
+
+    form_class = forms.GeometryField
+
+                                
+
+    geom_type = "GEOMETRY"
+
+    geom_class = None
+
+
+
+    def __init__(
+
+        self,
+
+        verbose_name=None,
+
+        dim=2,
+
+        geography=False,
+
+        *,
+
+        extent=(-180.0, -90.0, 180.0, 90.0),
+
+        tolerance=0.05,
+
+        **kwargs,
+
+    ):
+
+        
+
+                                                      
+
+        self.dim = dim
+
+
+
+                                                            
+
+        self.geography = geography
+
+
+
+                                                                      
+
+                                  
+
+        self._extent = extent
+
+        self._tolerance = tolerance
+
+
+
+        super().__init__(verbose_name=verbose_name, **kwargs)
+
+
+
+    def deconstruct(self):
+
+        name, path, args, kwargs = super().deconstruct()
+
+                                                           
+
+        if self.dim != 2:
+
+            kwargs["dim"] = self.dim
+
+        if self.geography is not False:
+
+            kwargs["geography"] = self.geography
+
+        if self._extent != (-180.0, -90.0, 180.0, 90.0):
+
+            kwargs["extent"] = self._extent
+
+        if self._tolerance != 0.05:
+
+            kwargs["tolerance"] = self._tolerance
+
+        return name, path, args, kwargs
+
+
+
+    def contribute_to_class(self, cls, name, **kwargs):
+
+        super().contribute_to_class(cls, name, **kwargs)
+
+
+
+                                                      
+
+        setattr(
+
+            cls,
+
+            self.attname,
+
+            SpatialProxy(self.geom_class or GEOSGeometry, self, load_func=GEOSGeometry),
+
+        )
+
+
+
+    def formfield(self, **kwargs):
+
+        defaults = {
+
+            "form_class": self.form_class,
+
+            "geom_type": self.geom_type,
+
+            "srid": self.srid,
+
+            **kwargs,
+
+        }
+
+        if self.dim > 2 and not getattr(
+
+            defaults["form_class"].widget, "supports_3d", False
+
+        ):
+
+            defaults.setdefault("widget", forms.Textarea)
+
+        return super().formfield(**defaults)
+
+
+
+    def select_format(self, compiler, sql, params):
+
+        
+
+        if not compiler.query.subquery:
+
+            return compiler.connection.ops.select % sql, params
+
+        return sql, params
+
+
+
+
+
+                                  
+
+class PointField(GeometryField):
+
+    geom_type = "POINT"
+
+    geom_class = Point
+
+    form_class = forms.PointField
+
+    description = _("Point")
+
+
+
+
+
+class LineStringField(GeometryField):
+
+    geom_type = "LINESTRING"
+
+    geom_class = LineString
+
+    form_class = forms.LineStringField
+
+    description = _("Line string")
+
+
+
+
+
+class PolygonField(GeometryField):
+
+    geom_type = "POLYGON"
+
+    geom_class = Polygon
+
+    form_class = forms.PolygonField
+
+    description = _("Polygon")
+
+
+
+
+
+class MultiPointField(GeometryField):
+
+    geom_type = "MULTIPOINT"
+
+    geom_class = MultiPoint
+
+    form_class = forms.MultiPointField
+
+    description = _("Multi-point")
+
+
+
+
+
+class MultiLineStringField(GeometryField):
+
+    geom_type = "MULTILINESTRING"
+
+    geom_class = MultiLineString
+
+    form_class = forms.MultiLineStringField
+
+    description = _("Multi-line string")
+
+
+
+
+
+class MultiPolygonField(GeometryField):
+
+    geom_type = "MULTIPOLYGON"
+
+    geom_class = MultiPolygon
+
+    form_class = forms.MultiPolygonField
+
+    description = _("Multi polygon")
+
+
+
+
+
+class GeometryCollectionField(GeometryField):
+
+    geom_type = "GEOMETRYCOLLECTION"
+
+    geom_class = GeometryCollection
+
+    form_class = forms.GeometryCollectionField
+
+    description = _("Geometry collection")
+
+
+
+
+
+class ExtentField(Field):
+
+    
+
+
+
+    description = _("Extent Aggregate Field")
+
+
+
+    def get_internal_type(self):
+
+        return "ExtentField"
+
+
+
+    def select_format(self, compiler, sql, params):
+
+        select = compiler.connection.ops.select_extent
+
+        return select % sql if select else sql, params
+
+
+
+
+
+class RasterField(BaseSpatialField):
+
+    
+
+
+
+    description = _("Raster Field")
+
+    geom_type = "RASTER"
+
+    geography = False
+
+
+
+    def _check_connection(self, connection):
+
+                                                                       
+
+                  
+
+        if (
+
+            not connection.features.gis_enabled
+
+            or not connection.features.supports_raster
+
+        ):
+
+            raise ImproperlyConfigured(
+
+                "Raster fields require backends with raster support."
+
+            )
+
+
+
+    def db_type(self, connection):
+
+        self._check_connection(connection)
+
+        return super().db_type(connection)
+
+
+
+    def from_db_value(self, value, expression, connection):
+
+        return connection.ops.parse_raster(value)
+
+
+
+    def contribute_to_class(self, cls, name, **kwargs):
+
+        super().contribute_to_class(cls, name, **kwargs)
+
+                                                                             
+
+                                                                             
+
+                                                                             
+
+                                  
+
+        setattr(cls, self.attname, SpatialProxy(gdal.GDALRaster, self))
+
+
+
+    def get_transform(self, name):
+
+        from django.contrib.gis.db.models.lookups import RasterBandTransform
+
+
+
+        try:
+
+            band_index = int(name)
+
+            return type(
+
+                "SpecificRasterBandTransform",
+
+                (RasterBandTransform,),
+
+                {"band_index": band_index},
+
+            )
+
+        except ValueError:
+
+            pass
+
+        return super().get_transform(name)
+

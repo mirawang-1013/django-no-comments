@@ -1,0 +1,14 @@
+from django.urls import path
+
+
+
+from . import admin as tz_admin                           
+
+
+
+urlpatterns = [
+
+    path("admin/", tz_admin.site.urls),
+
+]
+

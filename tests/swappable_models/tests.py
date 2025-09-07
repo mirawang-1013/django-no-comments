@@ -1,0 +1,90 @@
+from django.contrib.auth.models import Permission
+
+from django.contrib.contenttypes.models import ContentType
+
+from django.core import management
+
+from django.test import TestCase, override_settings
+
+
+
+from .models import Article
+
+
+
+
+
+class SwappableModelTests(TestCase):
+
+                                                
+
+    available_apps = [
+
+        "swappable_models",
+
+        "django.contrib.auth",
+
+        "django.contrib.contenttypes",
+
+    ]
+
+
+
+    @override_settings(TEST_ARTICLE_MODEL="swappable_models.AlternateArticle")
+
+    def test_generated_data(self):
+
+        
+
+
+
+                                                  
+
+        Permission.objects.filter(content_type__app_label="swappable_models").delete()
+
+        ContentType.objects.filter(app_label="swappable_models").delete()
+
+
+
+                                                                               
+
+        management.call_command("migrate", interactive=False, verbosity=0)
+
+
+
+                                                                    
+
+                                          
+
+        apps_models = [
+
+            (p.content_type.app_label, p.content_type.model)
+
+            for p in Permission.objects.all()
+
+        ]
+
+        self.assertIn(("swappable_models", "alternatearticle"), apps_models)
+
+        self.assertNotIn(("swappable_models", "article"), apps_models)
+
+
+
+        apps_models = [(ct.app_label, ct.model) for ct in ContentType.objects.all()]
+
+        self.assertIn(("swappable_models", "alternatearticle"), apps_models)
+
+        self.assertNotIn(("swappable_models", "article"), apps_models)
+
+
+
+    @override_settings(TEST_ARTICLE_MODEL="swappable_models.article")
+
+    def test_case_insensitive(self):
+
+        
+
+        Article.objects.all()
+
+        self.assertIsNone(Article._meta.swapped)
+

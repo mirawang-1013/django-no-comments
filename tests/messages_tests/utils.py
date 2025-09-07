@@ -1,0 +1,28 @@
+from django.contrib.messages import Message
+
+
+
+
+
+class DummyStorage:
+
+    
+
+
+
+    def __init__(self):
+
+        self.store = []
+
+
+
+    def add(self, level, message, extra_tags=""):
+
+        self.store.append(Message(level, message, extra_tags))
+
+
+
+    def __iter__(self):
+
+        return iter(self.store)
+
